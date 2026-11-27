@@ -7,9 +7,10 @@
  */
 
 const MEOW_CLIPS = [
-  'audio/meow-1.mp3',
-  'audio/meow-2.mp3',
-  'audio/meow-3.mp3',
+  'audio/cat-meow-1.mp3',
+  'audio/cat-meow-2.mp3',
+  'audio/cat-meow-3.mp3',
+  'audio/cat-meow-4.mp3',
 ];
 
 const PURR_CLIPS = [
@@ -24,7 +25,6 @@ const PLACECATS_GALLERY = [
 
 // ============================================================================
 // 1. Real Recorded Cat Audio Controller (Native HTMLAudioElement Only)
-//    Deferred preload so audio never competes with first cat image bandwidth.
 // ============================================================================
 class CatAudioEngine {
   constructor() {
@@ -110,7 +110,7 @@ class CatAudioEngine {
     this.activePurrIdx = Math.floor(Math.random() * this.purrs.length);
   }
 
-  playMeow(volume = 0.78) {
+  playMeow(volume = 0.82) {
     if (!this.enabled) return;
     this.warmUp();
     const now = performance.now();
@@ -170,11 +170,10 @@ class CatAudioEngine {
 
 // ============================================================================
 // 2. High-Speed Multi-Source Cat Fetcher (5 Sources + Batch Pool + Decode Queue)
-//    Sources: TheCatAPI, CATAAS, Wikimedia Commons, iNaturalist, Placecats
 // ============================================================================
 class CatMediaFetcher {
   constructor() {
-    this.mode = 'photo'; // 'photo' | 'motion'
+    this.mode = 'photo';
     this.pools = { photo: [], motion: [] };
     this.readyQueue = { photo: [], motion: [] };
     this.seenUrls = new Set();
@@ -205,7 +204,6 @@ class CatMediaFetcher {
       .finally(() => clearTimeout(t));
   }
 
-  // Source 1: TheCatAPI (batch 10)
   async _batchTheCatAPI(gifOnly = false) {
     const url = gifOnly
       ? 'https://api.thecatapi.com/v1/images/search?mime_types=gif&limit=10'
@@ -217,7 +215,6 @@ class CatMediaFetcher {
       .map((x) => ({ url: x.url, source: 'TheCatAPI' }));
   }
 
-  // Source 2: CATAAS (batch 12 with width=800 resize for fast load)
   async _batchCataas(gifOnly = false) {
     const skip = gifOnly ? this.cataasGifSkip : this.cataasSkip;
     if (gifOnly) this.cataasGifSkip = (this.cataasGifSkip + 12) % 180;
@@ -241,7 +238,6 @@ class CatMediaFetcher {
       });
   }
 
-  // Source 3: Wikimedia Commons (batch 12, 900px thumbnails, CORS origin=*)
   async _batchWikimedia() {
     const offset = this.wikiOffset;
     this.wikiOffset = (this.wikiOffset + 12) % 300;
@@ -258,7 +254,6 @@ class CatMediaFetcher {
       .map((ii) => ({ url: ii.thumburl || ii.url, source: 'Wikimedia' }));
   }
 
-  // Source 4: iNaturalist (Felis catus real citizen-science photos, medium size)
   async _batchINaturalist() {
     const page = this.inatPage;
     this.inatPage = 1 + ((this.inatPage + 1) % 80);
@@ -278,7 +273,6 @@ class CatMediaFetcher {
     return items;
   }
 
-  // Source 5: Placecats (zero-JSON instant curated URLs)
   _batchPlacecats() {
     const picks = this._shuffle([...PLACECATS_GALLERY]).slice(0, 4);
     const sizes = [[800, 600], [820, 620], [760, 640], [840, 600]];
@@ -299,7 +293,6 @@ class CatMediaFetcher {
       fresh.push(item);
     }
     if (!fresh.length) return;
-    // Interleave new items so sources stay diverse instead of clumping
     const pool = this.pools[mode];
     this._shuffle(fresh);
     for (const item of fresh) {
@@ -321,7 +314,6 @@ class CatMediaFetcher {
           this._batchTheCatAPI(false).then((items) => this._enqueuePool('photo', items)),
           this._batchCataas(false).then((items) => this._enqueuePool('photo', items)),
           this._batchWikimedia().then((items) => this._enqueuePool('photo', items)),
-          // iNaturalist runs in parallel without blocking fast first paint
           this._batchINaturalist().then((items) => this._enqueuePool('photo', items)).catch(() => {}),
         ];
 
@@ -334,9 +326,7 @@ class CatMediaFetcher {
         await Promise.any(tasks.map((p) => p.then(() => {
           if (!this.pools[mode].length) throw new Error('empty');
         })));
-      } catch {
-        // Fallback if all raced sources failed
-      }
+      } catch {}
       Promise.allSettled(tasks).finally(() => {
         this.fetching[mode] = false;
         this._fillReadyQueue(mode);
@@ -372,9 +362,10 @@ class CatMediaFetcher {
   _fillReadyQueue(mode) {
     const queue = this.readyQueue[mode];
     const pool = this.pools[mode];
-    while (queue.length < this.preloadAhead && pool.length > 0) {
+    let launched = 0;
+    while (queue.length + launched < this.preloadAhead && pool.length > 0 && launched < 2) {
       const candidate = pool.shift();
-      // Reserve slot with a promise-resolved object via async push
+      launched++;
       this._preloadAndDecode(candidate)
         .then((decoded) => {
           if (this.readyQueue[mode].length < this.preloadAhead + 2) {
@@ -384,29 +375,15 @@ class CatMediaFetcher {
         .catch(() => {
           if (this.pools[mode].length > 0) this._fillReadyQueue(mode);
         });
-      // Prevent launching more than needed in one tick
-      if (pool.length <= 4 && !this.fetching[mode]) {
-        this._refillPool(mode, false);
-      }
-      break;
     }
-    // Kick off up to preloadAhead concurrent decoders
-    if (queue.length < this.preloadAhead && pool.length > 0) {
-      setTimeout(() => {
-        if (this.readyQueue[mode].length < this.preloadAhead && this.pools[mode].length > 0) {
-          const nextCand = this.pools[mode].shift();
-          this._preloadAndDecode(nextCand)
-            .then((decoded) => this.readyQueue[mode].push(decoded))
-            .catch(() => {});
-        }
-      }, 120);
+    if (pool.length <= 4 && !this.fetching[mode]) {
+      this._refillPool(mode, false);
     }
   }
 
   async next(mode = this.mode) {
     this.mode = mode;
 
-    // 1. Instant 0ms hit from already-decoded ready queue!
     if (this.readyQueue[mode].length > 0) {
       const ready = this.readyQueue[mode].shift();
       this._fillReadyQueue(mode);
@@ -414,12 +391,10 @@ class CatMediaFetcher {
       return ready;
     }
 
-    // 2. If pool is empty, race all sources and take first responder immediately
     if (this.pools[mode].length === 0) {
       await this._refillPool(mode, true);
     }
 
-    // 3. Race up to 2 pool candidates so a single slow CDN image never stalls load
     while (this.pools[mode].length > 0) {
       const batch = this.pools[mode].splice(0, Math.min(2, this.pools[mode].length));
       try {
@@ -427,12 +402,9 @@ class CatMediaFetcher {
         this._fillReadyQueue(mode);
         if (this.pools[mode].length < 5) this._refillPool(mode, false);
         return winner;
-      } catch {
-        // try next batch
-      }
+      } catch {}
     }
 
-    // Last-resort direct CATAAS fallback
     return {
       url: mode === 'motion'
         ? `https://cataas.com/cat/gif?_=${Date.now()}`
@@ -611,7 +583,8 @@ class ARCameraController {
     this.onStateChange = onStateChange;
     this.stream = null;
     this.active = false;
-    this.facingMode = 'environment'; // rear camera default
+    this.busy = false;
+    this.facingMode = 'environment';
   }
 
   isSupported() {
@@ -620,38 +593,48 @@ class ARCameraController {
 
   async start(facingMode = this.facingMode) {
     if (!this.isSupported()) {
-      throw new Error('此裝置或瀏覽器不支援相機存取');
+      const err = new Error('UNSUPPORTED');
+      err.code = 'UNSUPPORTED';
+      throw err;
     }
-    this.stop(true);
-    this.facingMode = facingMode;
-
-    const constraints = {
-      audio: false,
-      video: {
-        facingMode: { ideal: facingMode },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-      },
-    };
-
+    this.busy = true;
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia(constraints);
-    } catch {
-      // Fallback to any available camera (e.g. desktop webcam)
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
-    }
+      this.stop(true);
+      this.facingMode = facingMode;
 
-    this.videoEl.srcObject = this.stream;
-    this.videoEl.classList.toggle('is-mirrored', this.facingMode === 'user');
-    this.videoEl.hidden = false;
-    await this.videoEl.play().catch(() => {});
-    this.active = true;
-    document.body.classList.add('is-ar-active');
-    this.onStateChange(true);
+      const constraints = {
+        audio: false,
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      };
+
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (firstErr) {
+        if (firstErr?.name === 'NotAllowedError' || firstErr?.name === 'PermissionDeniedError') {
+          throw firstErr;
+        }
+        // Fallback to any available camera (e.g. desktop webcam)
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      }
+
+      this.videoEl.srcObject = this.stream;
+      this.videoEl.classList.toggle('is-mirrored', this.facingMode === 'user');
+      this.videoEl.hidden = false;
+      await this.videoEl.play().catch(() => {});
+      this.active = true;
+      document.body.classList.add('is-ar-active');
+      this.onStateChange(true);
+    } finally {
+      this.busy = false;
+    }
   }
 
   async flip() {
-    if (!this.active) return;
+    if (!this.active || this.busy) return;
     const nextFacing = this.facingMode === 'environment' ? 'user' : 'environment';
     await this.start(nextFacing);
   }
@@ -670,7 +653,7 @@ class ARCameraController {
 }
 
 // ============================================================================
-// 5. Main App Wiring, Multi-Touch Pinch-Zoom + Pan & Petting Interactions
+// 5. Main App Wiring
 // ============================================================================
 const dom = {
   root: document.documentElement,
@@ -762,8 +745,8 @@ const view = {
   scale: 1,
   panX: 0,
   panY: 0,
-  minScale: 0.55,
-  maxScale: 3.2,
+  minScale: 0.5,
+  maxScale: 3.5,
 };
 
 function applyViewTransform(animate = false) {
@@ -777,8 +760,8 @@ function applyViewTransform(animate = false) {
 }
 
 function clampPan() {
-  const maxX = Math.max(window.innerWidth * 0.65, window.innerWidth * 0.45 * view.scale);
-  const maxY = Math.max(window.innerHeight * 0.65, window.innerHeight * 0.45 * view.scale);
+  const maxX = Math.max(window.innerWidth * 0.72, window.innerWidth * 0.5 * view.scale);
+  const maxY = Math.max(window.innerHeight * 0.72, window.innerHeight * 0.5 * view.scale);
   view.panX = Math.min(maxX, Math.max(-maxX, view.panX));
   view.panY = Math.min(maxY, Math.max(-maxY, view.panY));
 }
@@ -792,6 +775,11 @@ function resetView(animate = true) {
 
 dom.resetViewBtn.addEventListener('click', () => resetView(true));
 
+// Prevent iOS Safari native page pinch-zoom
+['gesturestart', 'gesturechange', 'gestureend'].forEach((evt) => {
+  document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+});
+
 // Desktop mouse wheel / trackpad pinch zoom
 dom.stage.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -801,7 +789,6 @@ dom.stage.addEventListener('wheel', (e) => {
   const nextScale = Math.min(view.maxScale, Math.max(view.minScale, prevScale * zoomFactor));
   if (nextScale === prevScale) return;
 
-  // Zoom toward pointer position relative to viewport center
   const cx = e.clientX - window.innerWidth / 2;
   const cy = e.clientY - window.innerHeight / 2;
   const ratio = nextScale / prevScale;
@@ -843,7 +830,6 @@ async function loadNextCat() {
     dom.catLoader.classList.add('is-hidden');
     dom.sourceBadge.textContent = `${source} · ${fetcher.mode === 'motion' ? '動態' : '圖片'}`;
 
-    // Warm up real cat audio in background AFTER first cat image is visible
     setTimeout(() => audio.warmUp(), 300);
   } catch {
     dom.catLoader.classList.add('is-hidden');
@@ -855,20 +841,10 @@ async function loadNextCat() {
 }
 
 // ============================================================================
-// Unified Multi-Touch + Single-Pointer Interaction Engine
-//   - 1 finger / mouse on cat: Tap (meow), Hold (purr), Drag (stroke + purr)
-//   - 2 fingers anywhere on stage: Pinch to Zoom + Hold & Move to Pan Viewport
+// Petting Interaction Helpers (Shared by Native Touch & Mouse/Pen)
 // ============================================================================
-const activePointers = new Map(); // pointerId -> { x, y }
-let isMultiTouch = false;
-let suppressSingleUntilEmpty = false;
-let prevPinchDist = 0;
-let prevPinchMidX = 0;
-let prevPinchMidY = 0;
-
 const pet = {
   active: false,
-  id: null,
   startX: 0,
   startY: 0,
   lastX: 0,
@@ -905,7 +881,6 @@ function cancelPetInteraction() {
   clearTimeout(pet.holdTimer);
   clearInterval(pet.purrWaveTimer);
   pet.active = false;
-  pet.id = null;
   pet.holding = false;
   pet.stroking = false;
   pet.moved = false;
@@ -915,7 +890,7 @@ function cancelPetInteraction() {
 }
 
 function triggerTapFeedback(x, y) {
-  audio.playMeow(0.8);
+  audio.playMeow(0.84);
   fx.addRipple(x, y, 92, 'rgba(255, 198, 152, 0.65)');
   fx.spawnParticles(x, y, 7, 'mixed');
   setAura(0.75, 1.04);
@@ -934,7 +909,7 @@ function triggerTapFeedback(x, y) {
 }
 
 function startHoldFeedback() {
-  if (!pet.active || pet.stroking || isMultiTouch) return;
+  if (!pet.active || pet.stroking || isTwoFingerTouch) return;
   pet.holding = true;
   dom.catFrame.classList.add('is-purring');
   dom.catFrame.style.setProperty('--press-scale', '0.985');
@@ -947,7 +922,7 @@ function startHoldFeedback() {
 
   clearInterval(pet.purrWaveTimer);
   pet.purrWaveTimer = setInterval(() => {
-    if (!pet.active || !pet.holding || isMultiTouch) return;
+    if (!pet.active || !pet.holding || isTwoFingerTouch) return;
     fx.addPurrWave(pet.lastX, pet.lastY);
     if (Math.random() < 0.6) {
       fx.spawnParticles(pet.lastX, pet.lastY, 2, 'heart');
@@ -955,112 +930,42 @@ function startHoldFeedback() {
   }, 680);
 }
 
-function getTwoPointerMetrics() {
-  const pts = Array.from(activePointers.values());
-  const p1 = pts[0];
-  const p2 = pts[1];
-  return {
-    dist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
-    midX: (p1.x + p2.x) / 2,
-    midY: (p1.y + p2.y) / 2,
-  };
+function beginPet(x, y) {
+  pet.active = true;
+  pet.startX = x;
+  pet.startY = y;
+  pet.lastX = x;
+  pet.lastY = y;
+  pet.startTime = performance.now();
+  pet.moved = false;
+  pet.holding = false;
+  pet.stroking = false;
+  pet.strokeDistance = 0;
+  pet.lastHappyMeowTime = performance.now();
+
+  dom.catFrame.classList.add('is-interacting');
+  dom.catFrame.style.setProperty('--press-scale', '0.985');
+  updateTilt(x, y, 5);
+
+  clearTimeout(pet.holdTimer);
+  pet.holdTimer = setTimeout(() => {
+    startHoldFeedback();
+  }, 260);
 }
 
-dom.stage.addEventListener('pointerdown', (e) => {
-  // Ignore clicks on retry button inside error overlay
-  if (e.target.closest('button, a')) return;
-  if (e.button !== 0 && e.pointerType === 'mouse') return;
+function movePet(x, y) {
+  if (!pet.active) return;
 
-  audio.unlock();
-  dismissHint();
-
-  dom.stage.setPointerCapture(e.pointerId);
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-  // Transition to 2-finger pinch-zoom & pan mode
-  if (activePointers.size >= 2) {
-    isMultiTouch = true;
-    suppressSingleUntilEmpty = true;
-    cancelPetInteraction();
-    const { dist, midX, midY } = getTwoPointerMetrics();
-    prevPinchDist = Math.max(1, dist);
-    prevPinchMidX = midX;
-    prevPinchMidY = midY;
-    showState(`縮放 ${Math.round(view.scale * 100)}%`);
-    return;
-  }
-
-  // Single pointer petting (only if starting inside the cat frame)
-  if (!suppressSingleUntilEmpty && dom.catError.hidden && dom.catFrame.contains(e.target)) {
-    pet.active = true;
-    pet.id = e.pointerId;
-    pet.startX = e.clientX;
-    pet.startY = e.clientY;
-    pet.lastX = e.clientX;
-    pet.lastY = e.clientY;
-    pet.startTime = performance.now();
-    pet.moved = false;
-    pet.holding = false;
-    pet.stroking = false;
-    pet.strokeDistance = 0;
-    pet.lastHappyMeowTime = performance.now();
-
-    dom.catFrame.classList.add('is-interacting');
-    dom.catFrame.style.setProperty('--press-scale', '0.985');
-    updateTilt(e.clientX, e.clientY, 5);
-
-    clearTimeout(pet.holdTimer);
-    pet.holdTimer = setTimeout(() => {
-      startHoldFeedback();
-    }, 260);
-  }
-});
-
-dom.stage.addEventListener('pointermove', (e) => {
-  if (!activePointers.has(e.pointerId)) return;
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-  // 2-finger pinch-to-zoom + 2-finger hold & drag to pan viewport
-  if (isMultiTouch && activePointers.size >= 2) {
-    const { dist, midX, midY } = getTwoPointerMetrics();
-    const safeDist = Math.max(1, dist);
-    const scaleRatio = safeDist / prevPinchDist;
-    const prevScale = view.scale;
-    const nextScale = Math.min(view.maxScale, Math.max(view.minScale, prevScale * scaleRatio));
-    const effectiveRatio = nextScale / prevScale;
-
-    // Pan by midpoint movement + keep pinch center anchored under fingers
-    const dx = midX - prevPinchMidX;
-    const dy = midY - prevPinchMidY;
-    const cx = midX - window.innerWidth / 2;
-    const cy = midY - window.innerHeight / 2;
-
-    view.panX = cx - (cx - (view.panX + dx)) * effectiveRatio;
-    view.panY = cy - (cy - (view.panY + dy)) * effectiveRatio;
-    view.scale = nextScale;
-    clampPan();
-    applyViewTransform(false);
-
-    prevPinchDist = safeDist;
-    prevPinchMidX = midX;
-    prevPinchMidY = midY;
-    showState(`縮放 ${Math.round(view.scale * 100)}%`);
-    return;
-  }
-
-  // Single-pointer petting & stroking
-  if (!pet.active || e.pointerId !== pet.id) return;
-
-  const dx = e.clientX - pet.lastX;
-  const dy = e.clientY - pet.lastY;
+  const dx = x - pet.lastX;
+  const dy = y - pet.lastY;
   const step = Math.hypot(dx, dy);
-  const totalDist = Math.hypot(e.clientX - pet.startX, e.clientY - pet.startY);
+  const totalDist = Math.hypot(x - pet.startX, y - pet.startY);
 
-  pet.lastX = e.clientX;
-  pet.lastY = e.clientY;
+  pet.lastX = x;
+  pet.lastY = y;
   pet.strokeDistance += step;
 
-  updateTilt(e.clientX, e.clientY, 8);
+  updateTilt(x, y, 8);
 
   if (totalDist >= 14) {
     pet.moved = true;
@@ -1073,7 +978,7 @@ dom.stage.addEventListener('pointermove', (e) => {
       showState('撫摸呼嚕中');
     }
 
-    fx.addTrailPoint(e.clientX, e.clientY);
+    fx.addTrailPoint(x, y);
 
     const speedFactor = Math.min(1, step / 22);
     audio.setPurr(0.5 + speedFactor * 0.42);
@@ -1082,50 +987,211 @@ dom.stage.addEventListener('pointermove', (e) => {
     const now = performance.now();
     if (now - pet.lastParticleTime > 75 && step > 3) {
       pet.lastParticleTime = now;
-      fx.spawnParticles(e.clientX, e.clientY, 2, 'mixed');
+      fx.spawnParticles(x, y, 2, 'mixed');
     }
 
     if (pet.strokeDistance > 750 && now - pet.lastHappyMeowTime > 3200) {
       pet.lastHappyMeowTime = now;
       pet.strokeDistance = 0;
-      audio.playMeow(0.68);
-      fx.spawnParticles(e.clientX, e.clientY, 5, 'heart');
+      audio.playMeow(0.72);
+      fx.spawnParticles(x, y, 5, 'heart');
     }
   }
-});
+}
 
-function handlePointerEnd(e, isTapCandidate) {
-  if (!activePointers.has(e.pointerId)) return;
-  activePointers.delete(e.pointerId);
+function finishPet(allowTap) {
+  if (!pet.active) return;
+  const elapsed = performance.now() - pet.startTime;
+  const wasTap = allowTap && !pet.moved && !pet.holding && elapsed < 270;
+  const x = pet.lastX;
+  const y = pet.lastY;
+  cancelPetInteraction();
+  if (wasTap) triggerTapFeedback(x, y);
+  else hideState();
+}
 
-  if (isMultiTouch) {
-    if (activePointers.size < 2) {
-      isMultiTouch = false;
+// ============================================================================
+// Native Touch Handler (100% Reliable 2-Finger Pinch-Zoom & Pan on iOS/Android)
+// ============================================================================
+let isTwoFingerTouch = false;
+let suppressTouchUntilZero = false;
+let prevTouchDist = 0;
+let prevTouchMidX = 0;
+let prevTouchMidY = 0;
+
+function readTwoTouches(touches) {
+  const t0 = touches[0];
+  const t1 = touches[1];
+  return {
+    dist: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY),
+    midX: (t0.clientX + t1.clientX) / 2,
+    midY: (t0.clientY + t1.clientY) / 2,
+  };
+}
+
+dom.stage.addEventListener('touchstart', (e) => {
+  if (e.target.closest('button, a')) return;
+  audio.unlock();
+  dismissHint();
+
+  if (e.touches.length >= 2) {
+    e.preventDefault();
+    isTwoFingerTouch = true;
+    suppressTouchUntilZero = true;
+    cancelPetInteraction();
+
+    const { dist, midX, midY } = readTwoTouches(e.touches);
+    prevTouchDist = Math.max(1, dist);
+    prevTouchMidX = midX;
+    prevTouchMidY = midY;
+    showState(`縮放 ${Math.round(view.scale * 100)}%`);
+    return;
+  }
+
+  if (e.touches.length === 1 && !suppressTouchUntilZero && dom.catError.hidden && dom.catFrame.contains(e.target)) {
+    e.preventDefault();
+    const t = e.touches[0];
+    beginPet(t.clientX, t.clientY);
+  }
+}, { passive: false });
+
+dom.stage.addEventListener('touchmove', (e) => {
+  if (e.touches.length >= 2) {
+    e.preventDefault();
+    if (!isTwoFingerTouch) {
+      isTwoFingerTouch = true;
+      suppressTouchUntilZero = true;
+      cancelPetInteraction();
+      const init = readTwoTouches(e.touches);
+      prevTouchDist = Math.max(1, init.dist);
+      prevTouchMidX = init.midX;
+      prevTouchMidY = init.midY;
+      return;
+    }
+
+    const { dist, midX, midY } = readTwoTouches(e.touches);
+    const safeDist = Math.max(1, dist);
+    const prevScale = view.scale;
+    const nextScale = Math.min(view.maxScale, Math.max(view.minScale, prevScale * (safeDist / prevTouchDist)));
+    const ratio = nextScale / prevScale;
+
+    const dx = midX - prevTouchMidX;
+    const dy = midY - prevTouchMidY;
+    const cx = midX - window.innerWidth / 2;
+    const cy = midY - window.innerHeight / 2;
+
+    view.panX = cx - (cx - (view.panX + dx)) * ratio;
+    view.panY = cy - (cy - (view.panY + dy)) * ratio;
+    view.scale = nextScale;
+    clampPan();
+    applyViewTransform(false);
+
+    prevTouchDist = safeDist;
+    prevTouchMidX = midX;
+    prevTouchMidY = midY;
+    showState(`縮放 ${Math.round(view.scale * 100)}%`);
+    return;
+  }
+
+  if (e.touches.length === 1 && pet.active && !isTwoFingerTouch) {
+    e.preventDefault();
+    const t = e.touches[0];
+    movePet(t.clientX, t.clientY);
+  }
+}, { passive: false });
+
+dom.stage.addEventListener('touchend', (e) => {
+  if (isTwoFingerTouch) {
+    if (e.touches.length < 2) {
+      isTwoFingerTouch = false;
       hideState();
     }
-    if (activePointers.size === 0) {
-      suppressSingleUntilEmpty = false;
+    if (e.touches.length === 0) {
+      suppressTouchUntilZero = false;
     }
     return;
   }
 
-  if (activePointers.size === 0) {
-    suppressSingleUntilEmpty = false;
+  if (e.touches.length === 0) {
+    suppressTouchUntilZero = false;
+    finishPet(true);
+  }
+}, { passive: true });
+
+dom.stage.addEventListener('touchcancel', () => {
+  isTwoFingerTouch = false;
+  suppressTouchUntilZero = false;
+  finishPet(false);
+}, { passive: true });
+
+// ============================================================================
+// Mouse / Pen Pointer Handler (Non-Touch Devices)
+// ============================================================================
+let mouseDown = false;
+let mousePanning = false;
+let mouseLastX = 0;
+let mouseLastY = 0;
+
+dom.stage.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch') return; // handled natively above
+  if (e.target.closest('button, a')) return;
+
+  audio.unlock();
+  dismissHint();
+
+  // Middle click or Shift+Drag pans the viewport on desktop
+  if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+    e.preventDefault();
+    mousePanning = true;
+    mouseLastX = e.clientX;
+    mouseLastY = e.clientY;
+    dom.stage.setPointerCapture(e.pointerId);
+    return;
   }
 
-  if (pet.active && e.pointerId === pet.id) {
-    const elapsed = performance.now() - pet.startTime;
-    const wasTap = isTapCandidate && !pet.moved && !pet.holding && elapsed < 270;
-    const x = pet.lastX;
-    const y = pet.lastY;
-    cancelPetInteraction();
-    if (wasTap) triggerTapFeedback(x, y);
-    else hideState();
+  if (e.button === 0 && dom.catError.hidden && dom.catFrame.contains(e.target)) {
+    mouseDown = true;
+    dom.stage.setPointerCapture(e.pointerId);
+    beginPet(e.clientX, e.clientY);
   }
-}
+});
 
-dom.stage.addEventListener('pointerup', (e) => handlePointerEnd(e, true));
-dom.stage.addEventListener('pointercancel', (e) => handlePointerEnd(e, false));
+dom.stage.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'touch') return;
+  if (mousePanning) {
+    view.panX += e.clientX - mouseLastX;
+    view.panY += e.clientY - mouseLastY;
+    mouseLastX = e.clientX;
+    mouseLastY = e.clientY;
+    clampPan();
+    applyViewTransform(false);
+    return;
+  }
+  if (mouseDown) {
+    movePet(e.clientX, e.clientY);
+  }
+});
+
+dom.stage.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'touch') return;
+  if (mousePanning) {
+    mousePanning = false;
+    return;
+  }
+  if (mouseDown) {
+    mouseDown = false;
+    finishPet(true);
+  }
+});
+
+dom.stage.addEventListener('pointercancel', (e) => {
+  if (e.pointerType === 'touch') return;
+  mousePanning = false;
+  if (mouseDown) {
+    mouseDown = false;
+    finishPet(false);
+  }
+});
 
 // Keyboard accessibility on cat stage
 dom.catFrame.addEventListener('keydown', (e) => {
@@ -1165,26 +1231,44 @@ dom.modeBtn.addEventListener('click', () => {
 dom.arBtn.addEventListener('click', async () => {
   audio.unlock();
   dismissHint();
+  if (ar.busy) return;
+
   if (ar.active) {
     ar.stop();
-    showState('已關閉 AR 實景', 1200);
+    showState('已關閉 AR 實景', 1400);
     return;
   }
-  showState('正在開啟相機…');
+
+  dom.arLabel.textContent = '開啟中';
+  showState('正在請求相機權限…');
+
   try {
     await ar.start('environment');
-    showState('AR 實景已啟用 · 可雙指擺放', 2200);
-  } catch {
+    showState('AR 實景已開啟 · 雙指可縮放移動', 2600);
+  } catch (err) {
     ar.stop();
-    showState('無法啟用相機，請確認權限', 2400);
+    const name = err?.name || err?.code || '';
+    if (name === 'UNSUPPORTED') {
+      showState('此瀏覽器不支援相機存取', 3200);
+    } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      showState('相機權限未允許，請在瀏覽器開啟', 3400);
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      showState('未偵測到可用相機鏡頭', 3200);
+    } else if (name === 'NotReadableError') {
+      showState('相機正被其他應用佔用', 3200);
+    } else {
+      showState('無法開啟相機，請檢查權限', 3200);
+    }
   }
 });
 
 dom.flipCamBtn.addEventListener('click', async () => {
+  showState('正在切換鏡頭…');
   try {
     await ar.flip();
+    showState(ar.facingMode === 'user' ? '已切換前置鏡頭' : '已切換後置鏡頭', 1500);
   } catch {
-    showState('無法切換鏡頭', 1800);
+    showState('無法切換鏡頭', 2000);
   }
 });
 
