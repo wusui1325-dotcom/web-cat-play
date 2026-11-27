@@ -2,17 +2,22 @@
 <html lang="zh-Hant" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>web-cat-play — 沉浸式擼貓模擬</title>
-  <meta name="description" content="沉浸式線上擼貓模擬網頁：即時取得真實貓咪影像與動態，搭配真實貓咪錄音回饋，支援點擊輕拍、長按懷抱與拖動撫摸。" />
+  <meta name="description" content="沉浸式線上擼貓模擬網頁：多來源即時取得真實貓咪影像與動態，支援真實貓咪錄音回饋、雙指縮放移動視角與 AR 實景模式。" />
   <meta name="theme-color" content="#0a0a0a" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='32' height='32' rx='10' fill='%230a0a0a' stroke='none'/%3E%3Ccircle cx='10.5' cy='12.5' r='2'/%3E%3Ccircle cx='16' cy='9.5' r='2'/%3E%3Ccircle cx='21.5' cy='12.5' r='2'/%3E%3Cpath d='M16 15.5c-3.2 0-5.8 2.4-5.8 5 0 1.8 1.5 2.8 3.2 2.5 1-.2 1.7-.5 2.6-.5s1.6.3 2.6.5c1.7.3 3.2-.7 3.2-2.5 0-2.6-2.6-5-5.8-5Z'/%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+TC:wght@400;500&display=swap" rel="stylesheet" />
+  <!-- Preconnect to live cat sources for minimal latency -->
+  <link rel="preconnect" href="https://api.thecatapi.com" crossorigin />
+  <link rel="preconnect" href="https://cdn2.thecatapi.com" crossorigin />
+  <link rel="preconnect" href="https://cataas.com" crossorigin />
+  <link rel="preconnect" href="https://upload.wikimedia.org" crossorigin />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <!-- AR / Live Camera Background Layer -->
+  <video id="arVideo" class="ar-video" autoplay playsinline muted hidden aria-hidden="true"></video>
+
   <!-- Minimalist Monochrome Top Bar -->
   <header class="topbar" aria-label="頂部資訊列">
     <div class="brand-pill" title="web-cat-play">
@@ -27,43 +32,65 @@
       <span id="sourceBadge" class="source-badge">載入中</span>
     </div>
 
-    <div id="statePill" class="state-pill" aria-live="polite" hidden>
-      <svg id="stateIcon" class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M12 21s-6.5-4.35-9-8.5C1.2 9.5 2.7 5.5 6.5 5.5c2.1 0 3.7 1.1 5.5 3 1.8-1.9 3.4-3 5.5-3 3.8 0 5.3 4 3.5 7-2.5 4.15-9 8.5-9 8.5Z" />
-      </svg>
-      <span id="stateText">呼嚕中</span>
+    <div class="topbar-actions">
+      <button type="button" id="flipCamBtn" class="mini-pill-btn" title="切換前 / 後鏡頭" hidden>
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+          <path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" />
+          <circle cx="12" cy="12" r="3" />
+          <path d="m18 22-3-3 3-3M6 2l3 3-3 3" />
+        </svg>
+        <span>切換鏡頭</span>
+      </button>
+
+      <button type="button" id="resetViewBtn" class="mini-pill-btn" title="重設縮放與視角 (R)" hidden>
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+          <path d="M3 3v5h5" />
+        </svg>
+        <span>重設視角</span>
+      </button>
+
+      <div id="statePill" class="state-pill" aria-live="polite" hidden>
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 21s-6.5-4.35-9-8.5C1.2 9.5 2.7 5.5 6.5 5.5c2.1 0 3.7 1.1 5.5 3 1.8-1.9 3.4-3 5.5-3 3.8 0 5.3 4 3.5 7-2.5 4.15-9 8.5-9 8.5Z" />
+        </svg>
+        <span id="stateText">呼嚕中</span>
+      </div>
     </div>
   </header>
 
   <!-- Full-Viewport Immersive Cat Stage (exempt from monochrome UI rule) -->
   <main class="stage" id="stage" aria-label="擼貓互動區">
-    <div class="cat-aura" id="catAura" aria-hidden="true"></div>
+    <div class="cat-viewport" id="catViewport">
+      <div class="cat-aura" id="catAura" aria-hidden="true"></div>
 
-    <div class="cat-frame" id="catFrame" role="button" tabindex="0" aria-label="點擊輕拍、長按懷抱或拖動撫摸貓咪">
-      <img id="catMedia" class="cat-media" alt="即時載入的貓咪影像" draggable="false" />
-      <div class="cat-loader" id="catLoader" aria-hidden="true">
-        <span class="loader-ring"></span>
-      </div>
-      <div class="cat-error" id="catError" hidden>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" />
-          <path d="M12 8v4m0 4h.01" />
-        </svg>
-        <span>暫時無法取得貓咪影像</span>
-        <button type="button" class="pill-btn" id="retryBtn">
+      <div class="cat-frame" id="catFrame" role="button" tabindex="0" aria-label="點擊輕拍、長按懷抱、拖動撫摸，或雙指縮放與移動視角">
+        <img id="catMedia" class="cat-media" alt="即時載入的貓咪影像" draggable="false" decoding="async" fetchpriority="high" />
+        <div class="cat-loader" id="catLoader" aria-hidden="true">
+          <span class="loader-ring"></span>
+        </div>
+        <div class="cat-error" id="catError" hidden>
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-            <path d="M21 3v6h-6" />
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 8v4m0 4h.01" />
           </svg>
-          <span>重試</span>
-        </button>
+          <span>暫時無法取得貓咪影像</span>
+          <button type="button" class="pill-btn" id="retryBtn">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+            <span>重試</span>
+          </button>
+        </div>
       </div>
     </div>
 
     <canvas id="fxCanvas" class="fx-canvas" aria-hidden="true"></canvas>
 
     <p class="gesture-hint" id="gestureHint">
-      點擊輕拍 · 長按懷抱 · 拖動撫摸
+      點擊輕拍 · 長按懷抱 · 拖動撫摸 · 雙指縮放與移動
     </p>
   </main>
 
@@ -90,6 +117,17 @@
         <polygon points="10,9.5 15.5,12 10,14.5" />
       </svg>
       <span class="btn-label" id="modeLabel">圖片</span>
+    </button>
+
+    <button type="button" class="dock-btn" id="arBtn" title="切換 AR / Live 實景模式 (A)" aria-pressed="false">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+        <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+        <path d="M20 16v2a2 2 0 0 1-2 2h-2" />
+        <path d="M8 20H6a2 2 0 0 1-2-2v-2" />
+        <path d="M12 8.5 15.5 10.5v4L12 16.5l-3.5-2v-4L12 8.5Z" />
+      </svg>
+      <span class="btn-label" id="arLabel">AR</span>
     </button>
 
     <button type="button" class="dock-btn" id="soundBtn" title="聲音開關 (M)" aria-pressed="true">
@@ -183,9 +221,15 @@
               <circle cx="9" cy="10" r="1.5" />
               <path d="m21 15-5-5L5 19" />
             </svg>
-            <span>即時貓咪影像來源</span>
+            <span>即時貓咪影像來源（5 大公開來源）</span>
           </h3>
           <ul class="credit-list">
+            <li>
+              <a href="https://thecatapi.com/" target="_blank" rel="noopener noreferrer">
+                <svg class="icon icon-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m-1.5-5.5L10 14M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+                <span><strong>TheCatAPI</strong> — 即時貓咪高畫質圖片與 GIF 動態</span>
+              </a>
+            </li>
             <li>
               <a href="https://cataas.com/" target="_blank" rel="noopener noreferrer">
                 <svg class="icon icon-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m-1.5-5.5L10 14M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
@@ -193,9 +237,21 @@
               </a>
             </li>
             <li>
-              <a href="https://thecatapi.com/" target="_blank" rel="noopener noreferrer">
+              <a href="https://commons.wikimedia.org/wiki/Category:Felis_silvestris_catus" target="_blank" rel="noopener noreferrer">
                 <svg class="icon icon-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m-1.5-5.5L10 14M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
-                <span><strong>TheCatAPI</strong> — 即時貓咪高畫質圖片與動態</span>
+                <span><strong>Wikimedia Commons</strong> — 開放授權真實家貓攝影集</span>
+              </a>
+            </li>
+            <li>
+              <a href="https://www.inaturalist.org/taxa/118552-Felis-catus" target="_blank" rel="noopener noreferrer">
+                <svg class="icon icon-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m-1.5-5.5L10 14M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+                <span><strong>iNaturalist</strong> — 公民科學家真實貓咪觀察影像（Felis catus）</span>
+              </a>
+            </li>
+            <li>
+              <a href="https://placecats.com/" target="_blank" rel="noopener noreferrer">
+                <svg class="icon icon-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m-1.5-5.5L10 14M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+                <span><strong>Placecats</strong> — 精選極速貓咪寫真集</span>
               </a>
             </li>
           </ul>
@@ -260,7 +316,7 @@
           <p class="credit-note">
             © 2026 <strong>web-cat-play</strong>. 本專案程式碼採用
             <a href="https://github.com/wusui1325-dotcom/web-cat-play/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
-            開源釋出。所有貓咪音檔皆為真實錄音並依原創作者授權標示使用；即時影像版權歸原攝影者與 API 平台所有。
+            開源釋出。AR 實景相機畫面僅於本機瀏覽器即時顯示，絕不上傳。所有貓咪音檔皆為真實錄音並依原創作者授權標示使用；即時影像版權歸原攝影者與 API 平台所有。
           </p>
         </section>
       </div>

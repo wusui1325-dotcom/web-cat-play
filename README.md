@@ -9,18 +9,23 @@
 
 - **極簡沉浸畫面**：全螢幕無干擾互動舞台，只保留必要的功能按鈕、素材來源與版權標識。
 - **現代黑白平面流線體 UI**：介面控制列與彈窗採用純黑白平面膠囊設計，每個按鈕與項目均配備獨立線條圖示；貓咪本身與撫摸互動回饋保留自然色彩與溫暖動態。
-- **即時取得貓咪影像與動態**：即時連線取得真實貓咪照片與動態 GIF，支援背景預載與一鍵切換。
-- **多手勢互動與視聽回饋**：
+- **5 大即時貓咪來源與極速預載**：同時串接 TheCatAPI、CATAAS、Wikimedia Commons、iNaturalist 與 Placecats，採多源競速（`Promise.any`）、批次抓取、尺寸最佳化與 3 隻預解碼佇列，大幅縮短載入與換貓等待時間。
+- **多手勢互動與視角控制**：
   - **點擊（Tap / Click）**：輕拍彈跳回饋、波紋與愛心粒子，播放真實貓叫錄音。
   - **長按（Hold）**：進入懷抱呼嚕狀態、呼吸脈動與呼嚕波紋，漸入播放真實貓咪呼嚕錄音。
-  - **拖動（Drag / Stroke）**：絲滑撫摸光軌、微傾視差與粒子回饋，依撫摸節奏動態調整真實呼嚕音量，持續撫摸會觸發親暱喵聲。
+  - **拖動（Drag / Stroke）**：絲滑撫摸光軌、微傾視差與粒子回饋，依撫摸節奏動態調整真實呼嚕音量。
+  - **雙指縮放與雙指移動視角（Pinch & Pan）**：支援雙指捏合縮放貓咪大小、雙指同時按住並拖動自由移動視角（桌面端亦支援滾輪縮放與一鍵重設視角）。
+- **AR / Live 實景場景模式**：一鍵開啟裝置相機作為即時實景背景（支援切換前／後鏡頭），可搭配雙指縮放與移動將貓咪擺放於真實空間中互動；相機畫面全程僅於本機瀏覽器即時顯示。
 - **100% 真實貓咪錄音（零 Web Audio 合成）**：所有貓叫與呼嚕聲皆來自真實錄音檔並透過原生 HTML5 `<audio>` 播放，完全不使用 Web Audio API 合成聲音。
 
 ## 素材來源與授權（Credits）
 
-### 即時影像 API
+### 即時影像 API（5 大公開來源）
+- [TheCatAPI](https://thecatapi.com/) — 隨機高畫質貓咪圖片與 GIF 動態
 - [CATAAS (Cat as a Service)](https://cataas.com/) — 隨機貓咪圖片與 GIF 動態
-- [TheCatAPI](https://thecatapi.com/) — 隨機高畫質貓咪圖片與動態
+- [Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:Felis_silvestris_catus) — 開放授權真實家貓攝影集
+- [iNaturalist](https://www.inaturalist.org/taxa/118552-Felis-catus) — 公民科學家真實貓咪觀察影像（Felis catus）
+- [Placecats](https://placecats.com/) — 精選極速貓咪寫真集
 
 ### 真實貓咪錄音（Wikimedia Commons）
 所有音檔已轉檔為通用 MP3 存放於 `audio/`：
@@ -39,4 +44,4 @@
 python3 -m http.server 8080
 ```
 
-開啟 `http://localhost:8080` 即可體驗。
+開啟 `http://localhost:8080` 即可體驗（AR 相機功能需於 `localhost` 或 `https://` 環境下使用）。

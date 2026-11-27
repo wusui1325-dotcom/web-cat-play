@@ -18,24 +18,32 @@ const PURR_CLIPS = [
   'audio/purr-3.mp3',
 ];
 
+const PLACECATS_GALLERY = [
+  'millie', 'neo', 'bella', 'poppy', 'louie', 'millie_neo', 'neo_banana', 'neo_2',
+];
+
 // ============================================================================
 // 1. Real Recorded Cat Audio Controller (Native HTMLAudioElement Only)
+//    Deferred preload so audio never competes with first cat image bandwidth.
 // ============================================================================
 class CatAudioEngine {
   constructor() {
     this.enabled = true;
     this.unlocked = false;
+    this.warmed = false;
     this.lastMeowIdx = -1;
 
     this.meows = MEOW_CLIPS.map((src) => {
-      const el = new Audio(src);
-      el.preload = 'auto';
+      const el = new Audio();
+      el.preload = 'none';
+      el.dataset.src = src;
       return el;
     });
 
     this.purrs = PURR_CLIPS.map((src) => {
-      const el = new Audio(src);
-      el.preload = 'auto';
+      const el = new Audio();
+      el.preload = 'none';
+      el.dataset.src = src;
       el.loop = true;
       el.volume = 0;
       return el;
@@ -50,10 +58,22 @@ class CatAudioEngine {
     requestAnimationFrame(this._fadeLoop);
   }
 
+  warmUp() {
+    if (this.warmed) return;
+    this.warmed = true;
+    [...this.meows, ...this.purrs].forEach((el) => {
+      if (!el.src) {
+        el.src = el.dataset.src;
+        el.preload = 'auto';
+        el.load();
+      }
+    });
+  }
+
   unlock() {
+    this.warmUp();
     if (this.unlocked) return;
     this.unlocked = true;
-    // Gently prime audio elements on first user gesture for mobile Safari/Chrome
     const purr = this.purrs[this.activePurrIdx];
     if (purr && purr.paused) {
       purr.volume = 0;
@@ -92,6 +112,7 @@ class CatAudioEngine {
 
   playMeow(volume = 0.78) {
     if (!this.enabled) return;
+    this.warmUp();
     const now = performance.now();
     if (now - this.lastMeowTime < 260) return;
     this.lastMeowTime = now;
@@ -102,7 +123,6 @@ class CatAudioEngine {
     }
     this.lastMeowIdx = idx;
 
-    // Clone node so overlapping quick taps play smoothly without abrupt cutoffs
     const base = this.meows[idx];
     const clip = base.cloneNode(true);
     clip.volume = Math.min(1, Math.max(0.15, volume));
@@ -114,6 +134,7 @@ class CatAudioEngine {
       this.purrTargetVol = 0;
       return;
     }
+    this.warmUp();
     const clamped = Math.min(0.92, Math.max(0, targetVolume));
     this.purrTargetVol = clamped;
     const purr = this.purrs[this.activePurrIdx];
@@ -129,7 +150,7 @@ class CatAudioEngine {
 
   _fadeLoop() {
     const purr = this.purrs[this.activePurrIdx];
-    if (purr) {
+    if (purr && purr.src) {
       const diff = this.purrTargetVol - this.purrCurrentVol;
       if (Math.abs(diff) > 0.004) {
         const rate = diff > 0 ? 0.08 : 0.045;
@@ -148,91 +169,276 @@ class CatAudioEngine {
 }
 
 // ============================================================================
-// 2. Live Cat Media Fetcher (CATAAS + TheCatAPI with Background Prefetch)
+// 2. High-Speed Multi-Source Cat Fetcher (5 Sources + Batch Pool + Decode Queue)
+//    Sources: TheCatAPI, CATAAS, Wikimedia Commons, iNaturalist, Placecats
 // ============================================================================
 class CatMediaFetcher {
   constructor() {
     this.mode = 'photo'; // 'photo' | 'motion'
-    this.toggleCounter = 0;
-    this.prefetched = { photo: null, motion: null };
+    this.pools = { photo: [], motion: [] };
+    this.readyQueue = { photo: [], motion: [] };
+    this.seenUrls = new Set();
+    this.fetching = { photo: false, motion: false };
+    this.preloadAhead = 3;
+    this.wikiOffset = Math.floor(Math.random() * 120);
+    this.inatPage = 1 + Math.floor(Math.random() * 40);
+    this.cataasSkip = Math.floor(Math.random() * 80);
+    this.cataasGifSkip = Math.floor(Math.random() * 40);
   }
 
-  async _fetchFromTheCatAPI(gifOnly = false) {
+  _shuffle(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  _fetchJson(url, timeoutMs = 6000) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { signal: ctrl.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .finally(() => clearTimeout(t));
+  }
+
+  // Source 1: TheCatAPI (batch 10)
+  async _batchTheCatAPI(gifOnly = false) {
     const url = gifOnly
-      ? 'https://api.thecatapi.com/v1/images/search?mime_types=gif&limit=1'
-      : 'https://api.thecatapi.com/v1/images/search?limit=1';
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`TheCatAPI ${res.status}`);
-    const data = await res.json();
-    if (!Array.isArray(data) || !data[0]?.url) throw new Error('Empty TheCatAPI response');
-    return { url: data[0].url, source: 'TheCatAPI' };
+      ? 'https://api.thecatapi.com/v1/images/search?mime_types=gif&limit=10'
+      : 'https://api.thecatapi.com/v1/images/search?limit=10';
+    const data = await this._fetchJson(url, 5000);
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter((x) => x?.url)
+      .map((x) => ({ url: x.url, source: 'TheCatAPI' }));
   }
 
-  async _fetchFromCataas(gifOnly = false) {
-    const endpoint = gifOnly
-      ? `https://cataas.com/cat/gif?json=true&_=${Date.now()}`
-      : `https://cataas.com/cat?json=true&_=${Date.now()}`;
-    const res = await fetch(endpoint, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`CATAAS ${res.status}`);
-    const data = await res.json();
-    const imgUrl = data.url
-      ? (data.url.startsWith('http') ? data.url : `https://cataas.com${data.url}`)
-      : (data._id || data.id ? `https://cataas.com/cat/${data._id || data.id}` : null);
-    if (!imgUrl) throw new Error('Empty CATAAS response');
-    return { url: imgUrl, source: 'CATAAS' };
+  // Source 2: CATAAS (batch 12 with width=800 resize for fast load)
+  async _batchCataas(gifOnly = false) {
+    const skip = gifOnly ? this.cataasGifSkip : this.cataasSkip;
+    if (gifOnly) this.cataasGifSkip = (this.cataasGifSkip + 12) % 180;
+    else this.cataasSkip = (this.cataasSkip + 12) % 500;
+
+    const url = gifOnly
+      ? `https://cataas.com/api/cats?tags=gif&limit=12&skip=${skip}`
+      : `https://cataas.com/api/cats?limit=12&skip=${skip}`;
+    const data = await this._fetchJson(url, 5500);
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter((x) => x?.id || x?._id)
+      .map((x) => {
+        const id = x.id || x._id;
+        return {
+          url: gifOnly
+            ? `https://cataas.com/cat/${id}`
+            : `https://cataas.com/cat/${id}?width=800`,
+          source: 'CATAAS',
+        };
+      });
   }
 
-  async _fetchFresh(mode) {
-    const isMotion = mode === 'motion';
-    // Motion mode prefers CATAAS GIFs (richer library), photo mode alternates both APIs
-    const order = isMotion
-      ? [() => this._fetchFromCataas(true), () => this._fetchFromTheCatAPI(true)]
-      : (this.toggleCounter++ % 2 === 0
-        ? [() => this._fetchFromTheCatAPI(false), () => this._fetchFromCataas(false)]
-        : [() => this._fetchFromCataas(false), () => this._fetchFromTheCatAPI(false)]);
+  // Source 3: Wikimedia Commons (batch 12, 900px thumbnails, CORS origin=*)
+  async _batchWikimedia() {
+    const offset = this.wikiOffset;
+    this.wikiOffset = (this.wikiOffset + 12) % 300;
+    const url =
+      'https://commons.wikimedia.org/w/api.php?action=query&generator=search' +
+      `&gsrsearch=${encodeURIComponent('filetype:bitmap domestic cat portrait')}` +
+      `&gsrnamespace=6&gsrlimit=12&gsroffset=${offset}` +
+      '&prop=imageinfo&iiprop=url|mime&iiurlwidth=900&format=json&origin=*';
+    const data = await this._fetchJson(url, 5500);
+    const pages = Object.values(data?.query?.pages || {});
+    return pages
+      .map((p) => p?.imageinfo?.[0])
+      .filter((ii) => ii && /^image\/(jpeg|png|webp)$/i.test(ii.mime || '') && (ii.thumburl || ii.url))
+      .map((ii) => ({ url: ii.thumburl || ii.url, source: 'Wikimedia' }));
+  }
 
-    let lastErr;
-    for (const attempt of order) {
-      try {
-        return await attempt();
-      } catch (err) {
-        lastErr = err;
+  // Source 4: iNaturalist (Felis catus real citizen-science photos, medium size)
+  async _batchINaturalist() {
+    const page = this.inatPage;
+    this.inatPage = 1 + ((this.inatPage + 1) % 80);
+    const url = `https://api.inaturalist.org/v1/observations?taxon_id=118552&photos=true&quality_grade=research&per_page=14&page=${page}`;
+    const data = await this._fetchJson(url, 7500);
+    const results = data?.results || [];
+    const items = [];
+    for (const obs of results) {
+      const photoUrl = obs?.photos?.[0]?.url;
+      if (photoUrl) {
+        items.push({
+          url: photoUrl.replace('/square.', '/medium.'),
+          source: 'iNaturalist',
+        });
       }
     }
-    throw lastErr || new Error('Failed to fetch cat media');
+    return items;
   }
 
-  _preloadImage(url) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => resolve(url);
-      img.onerror = reject;
-      img.src = url;
+  // Source 5: Placecats (zero-JSON instant curated URLs)
+  _batchPlacecats() {
+    const picks = this._shuffle([...PLACECATS_GALLERY]).slice(0, 4);
+    const sizes = [[800, 600], [820, 620], [760, 640], [840, 600]];
+    return picks.map((name, idx) => {
+      const [w, h] = sizes[idx % sizes.length];
+      return {
+        url: `https://placecats.com/${name}/${w}/${h}`,
+        source: 'Placecats',
+      };
     });
   }
 
-  async prefetch(mode = this.mode) {
-    try {
-      const item = await this._fetchFresh(mode);
-      await this._preloadImage(item.url);
-      this.prefetched[mode] = item;
-    } catch {
-      this.prefetched[mode] = null;
+  _enqueuePool(mode, items) {
+    const fresh = [];
+    for (const item of items) {
+      if (!item?.url || this.seenUrls.has(item.url)) continue;
+      this.seenUrls.add(item.url);
+      fresh.push(item);
+    }
+    if (!fresh.length) return;
+    // Interleave new items so sources stay diverse instead of clumping
+    const pool = this.pools[mode];
+    this._shuffle(fresh);
+    for (const item of fresh) {
+      const pos = Math.floor(Math.random() * (pool.length + 1));
+      pool.splice(pos, 0, item);
+    }
+  }
+
+  async _refillPool(mode, raceFirst = false) {
+    if (this.fetching[mode] && !raceFirst) return;
+    this.fetching[mode] = true;
+
+    const tasks = mode === 'motion'
+      ? [
+          this._batchCataas(true).then((items) => this._enqueuePool('motion', items)),
+          this._batchTheCatAPI(true).then((items) => this._enqueuePool('motion', items)),
+        ]
+      : [
+          this._batchTheCatAPI(false).then((items) => this._enqueuePool('photo', items)),
+          this._batchCataas(false).then((items) => this._enqueuePool('photo', items)),
+          this._batchWikimedia().then((items) => this._enqueuePool('photo', items)),
+          // iNaturalist runs in parallel without blocking fast first paint
+          this._batchINaturalist().then((items) => this._enqueuePool('photo', items)).catch(() => {}),
+        ];
+
+    if (mode === 'photo' && this.pools.photo.length < 2) {
+      this._enqueuePool('photo', this._batchPlacecats());
+    }
+
+    if (raceFirst) {
+      try {
+        await Promise.any(tasks.map((p) => p.then(() => {
+          if (!this.pools[mode].length) throw new Error('empty');
+        })));
+      } catch {
+        // Fallback if all raced sources failed
+      }
+      Promise.allSettled(tasks).finally(() => {
+        this.fetching[mode] = false;
+        this._fillReadyQueue(mode);
+      });
+    } else {
+      await Promise.allSettled(tasks);
+      this.fetching[mode] = false;
+      this._fillReadyQueue(mode);
+    }
+  }
+
+  _preloadAndDecode(item) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.decoding = 'async';
+      const timer = setTimeout(() => reject(new Error('Image timeout')), 7000);
+      img.onload = () => {
+        clearTimeout(timer);
+        if (typeof img.decode === 'function') {
+          img.decode().then(() => resolve(item)).catch(() => resolve(item));
+        } else {
+          resolve(item);
+        }
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('Image error'));
+      };
+      img.src = item.url;
+    });
+  }
+
+  _fillReadyQueue(mode) {
+    const queue = this.readyQueue[mode];
+    const pool = this.pools[mode];
+    while (queue.length < this.preloadAhead && pool.length > 0) {
+      const candidate = pool.shift();
+      // Reserve slot with a promise-resolved object via async push
+      this._preloadAndDecode(candidate)
+        .then((decoded) => {
+          if (this.readyQueue[mode].length < this.preloadAhead + 2) {
+            this.readyQueue[mode].push(decoded);
+          }
+        })
+        .catch(() => {
+          if (this.pools[mode].length > 0) this._fillReadyQueue(mode);
+        });
+      // Prevent launching more than needed in one tick
+      if (pool.length <= 4 && !this.fetching[mode]) {
+        this._refillPool(mode, false);
+      }
+      break;
+    }
+    // Kick off up to preloadAhead concurrent decoders
+    if (queue.length < this.preloadAhead && pool.length > 0) {
+      setTimeout(() => {
+        if (this.readyQueue[mode].length < this.preloadAhead && this.pools[mode].length > 0) {
+          const nextCand = this.pools[mode].shift();
+          this._preloadAndDecode(nextCand)
+            .then((decoded) => this.readyQueue[mode].push(decoded))
+            .catch(() => {});
+        }
+      }, 120);
     }
   }
 
   async next(mode = this.mode) {
     this.mode = mode;
-    const cached = this.prefetched[mode];
-    this.prefetched[mode] = null;
-    if (cached) {
-      this.prefetch(mode);
-      return cached;
+
+    // 1. Instant 0ms hit from already-decoded ready queue!
+    if (this.readyQueue[mode].length > 0) {
+      const ready = this.readyQueue[mode].shift();
+      this._fillReadyQueue(mode);
+      if (this.pools[mode].length < 5) this._refillPool(mode, false);
+      return ready;
     }
-    const fresh = await this._fetchFresh(mode);
-    this.prefetch(mode);
-    return fresh;
+
+    // 2. If pool is empty, race all sources and take first responder immediately
+    if (this.pools[mode].length === 0) {
+      await this._refillPool(mode, true);
+    }
+
+    // 3. Race up to 2 pool candidates so a single slow CDN image never stalls load
+    while (this.pools[mode].length > 0) {
+      const batch = this.pools[mode].splice(0, Math.min(2, this.pools[mode].length));
+      try {
+        const winner = await Promise.any(batch.map((it) => this._preloadAndDecode(it)));
+        this._fillReadyQueue(mode);
+        if (this.pools[mode].length < 5) this._refillPool(mode, false);
+        return winner;
+      } catch {
+        // try next batch
+      }
+    }
+
+    // Last-resort direct CATAAS fallback
+    return {
+      url: mode === 'motion'
+        ? `https://cataas.com/cat/gif?_=${Date.now()}`
+        : `https://cataas.com/cat?width=800&_=${Date.now()}`,
+      source: 'CATAAS',
+    };
   }
 }
 
@@ -266,25 +472,13 @@ class InteractionCanvas {
 
   addRipple(x, y, maxRadius = 86, color = 'rgba(255, 198, 148, 0.55)') {
     this.ripples.push({
-      x,
-      y,
-      r: 10,
-      maxR: maxRadius,
-      alpha: 0.72,
-      color,
-      speed: 2.2,
+      x, y, r: 10, maxR: maxRadius, alpha: 0.72, color, speed: 2.2,
     });
   }
 
   addPurrWave(x, y) {
     this.ripples.push({
-      x,
-      y,
-      r: 14,
-      maxR: 130,
-      alpha: 0.52,
-      color: 'rgba(255, 184, 134, 0.45)',
-      speed: 1.35,
+      x, y, r: 14, maxR: 130, alpha: 0.52, color: 'rgba(255, 184, 134, 0.45)', speed: 1.35,
     });
   }
 
@@ -349,7 +543,6 @@ class InteractionCanvas {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // 1. Silky warm stroke trail
     if (this.trail.length > 1) {
       for (let i = 1; i < this.trail.length; i++) {
         const p0 = this.trail[i - 1];
@@ -369,7 +562,6 @@ class InteractionCanvas {
       this.trail = this.trail.filter((p) => p.life > 0.02);
     }
 
-    // 2. Ripples & purr waves
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const rp = this.ripples[i];
       rp.r += rp.speed;
@@ -388,7 +580,6 @@ class InteractionCanvas {
       ctx.restore();
     }
 
-    // 3. Floating warm particles
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.x += p.vx;
@@ -402,11 +593,8 @@ class InteractionCanvas {
       ctx.save();
       ctx.globalAlpha = p.alpha;
       ctx.fillStyle = p.color;
-      if (p.shape === 'heart') {
-        this._drawHeart(ctx, p.x, p.y, p.size, p.rot);
-      } else {
-        this._drawSparkle(ctx, p.x, p.y, p.size, p.rot);
-      }
+      if (p.shape === 'heart') this._drawHeart(ctx, p.x, p.y, p.size, p.rot);
+      else this._drawSparkle(ctx, p.x, p.y, p.size, p.rot);
       ctx.restore();
     }
 
@@ -415,10 +603,80 @@ class InteractionCanvas {
 }
 
 // ============================================================================
-// 4. Main App Wiring & Unified Pointer Interaction (Tap / Hold / Drag)
+// 4. AR / Live Camera Scene Controller
+// ============================================================================
+class ARCameraController {
+  constructor(videoEl, onStateChange) {
+    this.videoEl = videoEl;
+    this.onStateChange = onStateChange;
+    this.stream = null;
+    this.active = false;
+    this.facingMode = 'environment'; // rear camera default
+  }
+
+  isSupported() {
+    return Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  }
+
+  async start(facingMode = this.facingMode) {
+    if (!this.isSupported()) {
+      throw new Error('此裝置或瀏覽器不支援相機存取');
+    }
+    this.stop(true);
+    this.facingMode = facingMode;
+
+    const constraints = {
+      audio: false,
+      video: {
+        facingMode: { ideal: facingMode },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+    };
+
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch {
+      // Fallback to any available camera (e.g. desktop webcam)
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
+
+    this.videoEl.srcObject = this.stream;
+    this.videoEl.classList.toggle('is-mirrored', this.facingMode === 'user');
+    this.videoEl.hidden = false;
+    await this.videoEl.play().catch(() => {});
+    this.active = true;
+    document.body.classList.add('is-ar-active');
+    this.onStateChange(true);
+  }
+
+  async flip() {
+    if (!this.active) return;
+    const nextFacing = this.facingMode === 'environment' ? 'user' : 'environment';
+    await this.start(nextFacing);
+  }
+
+  stop(silent = false) {
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.videoEl.srcObject = null;
+    this.videoEl.hidden = true;
+    this.active = false;
+    document.body.classList.remove('is-ar-active');
+    if (!silent) this.onStateChange(false);
+  }
+}
+
+// ============================================================================
+// 5. Main App Wiring, Multi-Touch Pinch-Zoom + Pan & Petting Interactions
 // ============================================================================
 const dom = {
   root: document.documentElement,
+  stage: document.getElementById('stage'),
+  arVideo: document.getElementById('arVideo'),
+  catViewport: document.getElementById('catViewport'),
   catFrame: document.getElementById('catFrame'),
   catMedia: document.getElementById('catMedia'),
   catLoader: document.getElementById('catLoader'),
@@ -430,11 +688,15 @@ const dom = {
   sourceBadge: document.getElementById('sourceBadge'),
   statePill: document.getElementById('statePill'),
   stateText: document.getElementById('stateText'),
+  flipCamBtn: document.getElementById('flipCamBtn'),
+  resetViewBtn: document.getElementById('resetViewBtn'),
   nextCatBtn: document.getElementById('nextCatBtn'),
   modeBtn: document.getElementById('modeBtn'),
   modeIconPhoto: document.getElementById('modeIconPhoto'),
   modeIconMotion: document.getElementById('modeIconMotion'),
   modeLabel: document.getElementById('modeLabel'),
+  arBtn: document.getElementById('arBtn'),
+  arLabel: document.getElementById('arLabel'),
   soundBtn: document.getElementById('soundBtn'),
   soundIconOn: document.getElementById('soundIconOn'),
   soundIconOff: document.getElementById('soundIconOff'),
@@ -455,6 +717,12 @@ const dom = {
 const audio = new CatAudioEngine();
 const fetcher = new CatMediaFetcher();
 const fx = new InteractionCanvas(dom.fxCanvas);
+const ar = new ARCameraController(dom.arVideo, (isActive) => {
+  dom.arBtn.classList.toggle('is-active', isActive);
+  dom.arBtn.setAttribute('aria-pressed', String(isActive));
+  dom.arLabel.textContent = isActive ? 'AR 開' : 'AR';
+  dom.flipCamBtn.hidden = !isActive;
+});
 
 let isLoadingCat = false;
 let hintDismissed = false;
@@ -487,25 +755,96 @@ function setAura(opacity, scale = 1) {
   dom.catAura.style.setProperty('--aura-scale', String(scale));
 }
 
+// ============================================================================
+// Viewport Transform State (2-Finger Pinch-to-Zoom + 2-Finger Pan + Wheel)
+// ============================================================================
+const view = {
+  scale: 1,
+  panX: 0,
+  panY: 0,
+  minScale: 0.55,
+  maxScale: 3.2,
+};
+
+function applyViewTransform(animate = false) {
+  dom.catViewport.classList.toggle('is-resetting', animate);
+  dom.catViewport.style.setProperty('--pan-x', `${view.panX.toFixed(1)}px`);
+  dom.catViewport.style.setProperty('--pan-y', `${view.panY.toFixed(1)}px`);
+  dom.catViewport.style.setProperty('--zoom-scale', view.scale.toFixed(4));
+
+  const isModified = Math.abs(view.scale - 1) > 0.03 || Math.abs(view.panX) > 6 || Math.abs(view.panY) > 6;
+  dom.resetViewBtn.hidden = !isModified;
+}
+
+function clampPan() {
+  const maxX = Math.max(window.innerWidth * 0.65, window.innerWidth * 0.45 * view.scale);
+  const maxY = Math.max(window.innerHeight * 0.65, window.innerHeight * 0.45 * view.scale);
+  view.panX = Math.min(maxX, Math.max(-maxX, view.panX));
+  view.panY = Math.min(maxY, Math.max(-maxY, view.panY));
+}
+
+function resetView(animate = true) {
+  view.scale = 1;
+  view.panX = 0;
+  view.panY = 0;
+  applyViewTransform(animate);
+}
+
+dom.resetViewBtn.addEventListener('click', () => resetView(true));
+
+// Desktop mouse wheel / trackpad pinch zoom
+dom.stage.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  dismissHint();
+  const zoomFactor = e.ctrlKey ? Math.exp(-e.deltaY * 0.01) : Math.exp(-e.deltaY * 0.0022);
+  const prevScale = view.scale;
+  const nextScale = Math.min(view.maxScale, Math.max(view.minScale, prevScale * zoomFactor));
+  if (nextScale === prevScale) return;
+
+  // Zoom toward pointer position relative to viewport center
+  const cx = e.clientX - window.innerWidth / 2;
+  const cy = e.clientY - window.innerHeight / 2;
+  const ratio = nextScale / prevScale;
+  view.panX = cx - (cx - view.panX) * ratio;
+  view.panY = cy - (cy - view.panY) * ratio;
+  view.scale = nextScale;
+  clampPan();
+  applyViewTransform(false);
+}, { passive: false });
+
+// ============================================================================
+// Load Cat Media (Instant if Preloaded)
+// ============================================================================
 async function loadNextCat() {
   if (isLoadingCat) return;
   isLoadingCat = true;
   dom.catError.hidden = true;
-  dom.catLoader.classList.remove('is-hidden');
-  dom.catMedia.classList.remove('is-loaded');
-  dom.sourceBadge.textContent = '載入中';
+
+  const hasInstant = fetcher.readyQueue[fetcher.mode].length > 0;
+  if (!hasInstant) {
+    dom.catLoader.classList.remove('is-hidden');
+    dom.catMedia.classList.remove('is-loaded');
+    dom.sourceBadge.textContent = '載入中';
+  }
 
   try {
     const { url, source } = await fetcher.next(fetcher.mode);
-    await new Promise((resolve, reject) => {
-      dom.catMedia.onload = () => resolve();
-      dom.catMedia.onerror = () => reject(new Error('Image load error'));
+    if (dom.catMedia.src !== url) {
       dom.catMedia.src = url;
-    });
+      if (!dom.catMedia.complete) {
+        await new Promise((resolve, reject) => {
+          dom.catMedia.onload = resolve;
+          dom.catMedia.onerror = () => reject(new Error('Image load error'));
+        });
+      }
+    }
     audio.selectRandomPurrVoice();
     dom.catMedia.classList.add('is-loaded');
     dom.catLoader.classList.add('is-hidden');
     dom.sourceBadge.textContent = `${source} · ${fetcher.mode === 'motion' ? '動態' : '圖片'}`;
+
+    // Warm up real cat audio in background AFTER first cat image is visible
+    setTimeout(() => audio.warmUp(), 300);
   } catch {
     dom.catLoader.classList.add('is-hidden');
     dom.catError.hidden = false;
@@ -516,9 +855,18 @@ async function loadNextCat() {
 }
 
 // ============================================================================
-// Pointer Interaction State Machine (Click / Long Press / Drag)
+// Unified Multi-Touch + Single-Pointer Interaction Engine
+//   - 1 finger / mouse on cat: Tap (meow), Hold (purr), Drag (stroke + purr)
+//   - 2 fingers anywhere on stage: Pinch to Zoom + Hold & Move to Pan Viewport
 // ============================================================================
-const pointer = {
+const activePointers = new Map(); // pointerId -> { x, y }
+let isMultiTouch = false;
+let suppressSingleUntilEmpty = false;
+let prevPinchDist = 0;
+let prevPinchMidX = 0;
+let prevPinchMidY = 0;
+
+const pet = {
   active: false,
   id: null,
   startX: 0,
@@ -553,6 +901,19 @@ function resetFrameTransform() {
   setAura(0, 0.92);
 }
 
+function cancelPetInteraction() {
+  clearTimeout(pet.holdTimer);
+  clearInterval(pet.purrWaveTimer);
+  pet.active = false;
+  pet.id = null;
+  pet.holding = false;
+  pet.stroking = false;
+  pet.moved = false;
+  pet.strokeDistance = 0;
+  audio.stopPurr();
+  resetFrameTransform();
+}
+
 function triggerTapFeedback(x, y) {
   audio.playMeow(0.8);
   fx.addRipple(x, y, 92, 'rgba(255, 198, 152, 0.65)');
@@ -565,7 +926,7 @@ function triggerTapFeedback(x, y) {
     dom.catFrame.style.setProperty('--press-scale', '1.015');
   }, 90);
   setTimeout(() => {
-    if (!pointer.active) {
+    if (!pet.active) {
       dom.catFrame.style.setProperty('--press-scale', '1');
       setAura(0, 0.92);
     }
@@ -573,141 +934,198 @@ function triggerTapFeedback(x, y) {
 }
 
 function startHoldFeedback() {
-  if (!pointer.active || pointer.stroking) return;
-  pointer.holding = true;
+  if (!pet.active || pet.stroking || isMultiTouch) return;
+  pet.holding = true;
   dom.catFrame.classList.add('is-purring');
   dom.catFrame.style.setProperty('--press-scale', '0.985');
   audio.setPurr(0.74);
   setAura(0.92, 1.06);
   showState('呼嚕呼嚕中');
 
-  fx.addPurrWave(pointer.lastX, pointer.lastY);
-  fx.spawnParticles(pointer.lastX, pointer.lastY, 3, 'heart');
+  fx.addPurrWave(pet.lastX, pet.lastY);
+  fx.spawnParticles(pet.lastX, pet.lastY, 3, 'heart');
 
-  clearInterval(pointer.purrWaveTimer);
-  pointer.purrWaveTimer = setInterval(() => {
-    if (!pointer.active || !pointer.holding) return;
-    fx.addPurrWave(pointer.lastX, pointer.lastY);
+  clearInterval(pet.purrWaveTimer);
+  pet.purrWaveTimer = setInterval(() => {
+    if (!pet.active || !pet.holding || isMultiTouch) return;
+    fx.addPurrWave(pet.lastX, pet.lastY);
     if (Math.random() < 0.6) {
-      fx.spawnParticles(pointer.lastX, pointer.lastY, 2, 'heart');
+      fx.spawnParticles(pet.lastX, pet.lastY, 2, 'heart');
     }
   }, 680);
 }
 
-function endPointerInteraction(isTapCandidate) {
-  clearTimeout(pointer.holdTimer);
-  clearInterval(pointer.purrWaveTimer);
-
-  const elapsed = performance.now() - pointer.startTime;
-  const wasTap = isTapCandidate && !pointer.moved && !pointer.holding && elapsed < 270;
-  const x = pointer.lastX;
-  const y = pointer.lastY;
-
-  pointer.active = false;
-  pointer.id = null;
-  pointer.holding = false;
-  pointer.stroking = false;
-  pointer.moved = false;
-  pointer.strokeDistance = 0;
-
-  audio.stopPurr();
-  resetFrameTransform();
-
-  if (wasTap) {
-    triggerTapFeedback(x, y);
-  } else {
-    hideState();
-  }
+function getTwoPointerMetrics() {
+  const pts = Array.from(activePointers.values());
+  const p1 = pts[0];
+  const p2 = pts[1];
+  return {
+    dist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+    midX: (p1.x + p2.x) / 2,
+    midY: (p1.y + p2.y) / 2,
+  };
 }
 
-dom.catFrame.addEventListener('pointerdown', (e) => {
+dom.stage.addEventListener('pointerdown', (e) => {
+  // Ignore clicks on retry button inside error overlay
+  if (e.target.closest('button, a')) return;
   if (e.button !== 0 && e.pointerType === 'mouse') return;
-  if (!dom.catError.hidden) return;
 
   audio.unlock();
   dismissHint();
 
-  dom.catFrame.setPointerCapture(e.pointerId);
-  pointer.active = true;
-  pointer.id = e.pointerId;
-  pointer.startX = e.clientX;
-  pointer.startY = e.clientY;
-  pointer.lastX = e.clientX;
-  pointer.lastY = e.clientY;
-  pointer.startTime = performance.now();
-  pointer.moved = false;
-  pointer.holding = false;
-  pointer.stroking = false;
-  pointer.strokeDistance = 0;
-  pointer.lastHappyMeowTime = performance.now();
+  dom.stage.setPointerCapture(e.pointerId);
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-  dom.catFrame.classList.add('is-interacting');
-  dom.catFrame.style.setProperty('--press-scale', '0.985');
-  updateTilt(e.clientX, e.clientY, 5);
+  // Transition to 2-finger pinch-zoom & pan mode
+  if (activePointers.size >= 2) {
+    isMultiTouch = true;
+    suppressSingleUntilEmpty = true;
+    cancelPetInteraction();
+    const { dist, midX, midY } = getTwoPointerMetrics();
+    prevPinchDist = Math.max(1, dist);
+    prevPinchMidX = midX;
+    prevPinchMidY = midY;
+    showState(`縮放 ${Math.round(view.scale * 100)}%`);
+    return;
+  }
 
-  clearTimeout(pointer.holdTimer);
-  pointer.holdTimer = setTimeout(() => {
-    startHoldFeedback();
-  }, 260);
+  // Single pointer petting (only if starting inside the cat frame)
+  if (!suppressSingleUntilEmpty && dom.catError.hidden && dom.catFrame.contains(e.target)) {
+    pet.active = true;
+    pet.id = e.pointerId;
+    pet.startX = e.clientX;
+    pet.startY = e.clientY;
+    pet.lastX = e.clientX;
+    pet.lastY = e.clientY;
+    pet.startTime = performance.now();
+    pet.moved = false;
+    pet.holding = false;
+    pet.stroking = false;
+    pet.strokeDistance = 0;
+    pet.lastHappyMeowTime = performance.now();
+
+    dom.catFrame.classList.add('is-interacting');
+    dom.catFrame.style.setProperty('--press-scale', '0.985');
+    updateTilt(e.clientX, e.clientY, 5);
+
+    clearTimeout(pet.holdTimer);
+    pet.holdTimer = setTimeout(() => {
+      startHoldFeedback();
+    }, 260);
+  }
 });
 
-dom.catFrame.addEventListener('pointermove', (e) => {
-  if (!pointer.active || e.pointerId !== pointer.id) return;
+dom.stage.addEventListener('pointermove', (e) => {
+  if (!activePointers.has(e.pointerId)) return;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-  const dx = e.clientX - pointer.lastX;
-  const dy = e.clientY - pointer.lastY;
+  // 2-finger pinch-to-zoom + 2-finger hold & drag to pan viewport
+  if (isMultiTouch && activePointers.size >= 2) {
+    const { dist, midX, midY } = getTwoPointerMetrics();
+    const safeDist = Math.max(1, dist);
+    const scaleRatio = safeDist / prevPinchDist;
+    const prevScale = view.scale;
+    const nextScale = Math.min(view.maxScale, Math.max(view.minScale, prevScale * scaleRatio));
+    const effectiveRatio = nextScale / prevScale;
+
+    // Pan by midpoint movement + keep pinch center anchored under fingers
+    const dx = midX - prevPinchMidX;
+    const dy = midY - prevPinchMidY;
+    const cx = midX - window.innerWidth / 2;
+    const cy = midY - window.innerHeight / 2;
+
+    view.panX = cx - (cx - (view.panX + dx)) * effectiveRatio;
+    view.panY = cy - (cy - (view.panY + dy)) * effectiveRatio;
+    view.scale = nextScale;
+    clampPan();
+    applyViewTransform(false);
+
+    prevPinchDist = safeDist;
+    prevPinchMidX = midX;
+    prevPinchMidY = midY;
+    showState(`縮放 ${Math.round(view.scale * 100)}%`);
+    return;
+  }
+
+  // Single-pointer petting & stroking
+  if (!pet.active || e.pointerId !== pet.id) return;
+
+  const dx = e.clientX - pet.lastX;
+  const dy = e.clientY - pet.lastY;
   const step = Math.hypot(dx, dy);
-  const totalDist = Math.hypot(e.clientX - pointer.startX, e.clientY - pointer.startY);
+  const totalDist = Math.hypot(e.clientX - pet.startX, e.clientY - pet.startY);
 
-  pointer.lastX = e.clientX;
-  pointer.lastY = e.clientY;
-  pointer.strokeDistance += step;
+  pet.lastX = e.clientX;
+  pet.lastY = e.clientY;
+  pet.strokeDistance += step;
 
   updateTilt(e.clientX, e.clientY, 8);
 
   if (totalDist >= 14) {
-    pointer.moved = true;
-    if (!pointer.stroking) {
-      pointer.stroking = true;
-      pointer.holding = false;
-      clearTimeout(pointer.holdTimer);
-      clearInterval(pointer.purrWaveTimer);
+    pet.moved = true;
+    if (!pet.stroking) {
+      pet.stroking = true;
+      pet.holding = false;
+      clearTimeout(pet.holdTimer);
+      clearInterval(pet.purrWaveTimer);
       dom.catFrame.classList.add('is-purring');
       showState('撫摸呼嚕中');
     }
 
     fx.addTrailPoint(e.clientX, e.clientY);
 
-    // Modulate real purr recording volume smoothly with petting speed
     const speedFactor = Math.min(1, step / 22);
     audio.setPurr(0.5 + speedFactor * 0.42);
     setAura(0.78 + speedFactor * 0.22, 1.03 + speedFactor * 0.05);
 
     const now = performance.now();
-    if (now - pointer.lastParticleTime > 75 && step > 3) {
-      pointer.lastParticleTime = now;
+    if (now - pet.lastParticleTime > 75 && step > 3) {
+      pet.lastParticleTime = now;
       fx.spawnParticles(e.clientX, e.clientY, 2, 'mixed');
     }
 
-    // Affectionate real meow after sustained gentle petting
-    if (pointer.strokeDistance > 750 && now - pointer.lastHappyMeowTime > 3200) {
-      pointer.lastHappyMeowTime = now;
-      pointer.strokeDistance = 0;
+    if (pet.strokeDistance > 750 && now - pet.lastHappyMeowTime > 3200) {
+      pet.lastHappyMeowTime = now;
+      pet.strokeDistance = 0;
       audio.playMeow(0.68);
       fx.spawnParticles(e.clientX, e.clientY, 5, 'heart');
     }
   }
 });
 
-dom.catFrame.addEventListener('pointerup', (e) => {
-  if (!pointer.active || e.pointerId !== pointer.id) return;
-  endPointerInteraction(true);
-});
+function handlePointerEnd(e, isTapCandidate) {
+  if (!activePointers.has(e.pointerId)) return;
+  activePointers.delete(e.pointerId);
 
-dom.catFrame.addEventListener('pointercancel', (e) => {
-  if (!pointer.active || e.pointerId !== pointer.id) return;
-  endPointerInteraction(false);
-});
+  if (isMultiTouch) {
+    if (activePointers.size < 2) {
+      isMultiTouch = false;
+      hideState();
+    }
+    if (activePointers.size === 0) {
+      suppressSingleUntilEmpty = false;
+    }
+    return;
+  }
+
+  if (activePointers.size === 0) {
+    suppressSingleUntilEmpty = false;
+  }
+
+  if (pet.active && e.pointerId === pet.id) {
+    const elapsed = performance.now() - pet.startTime;
+    const wasTap = isTapCandidate && !pet.moved && !pet.holding && elapsed < 270;
+    const x = pet.lastX;
+    const y = pet.lastY;
+    cancelPetInteraction();
+    if (wasTap) triggerTapFeedback(x, y);
+    else hideState();
+  }
+}
+
+dom.stage.addEventListener('pointerup', (e) => handlePointerEnd(e, true));
+dom.stage.addEventListener('pointercancel', (e) => handlePointerEnd(e, false));
 
 // Keyboard accessibility on cat stage
 dom.catFrame.addEventListener('keydown', (e) => {
@@ -720,7 +1138,7 @@ dom.catFrame.addEventListener('keydown', (e) => {
 });
 
 // ============================================================================
-// 5. Controls, Theme, Fullscreen & Credits Modal
+// 6. Controls, AR Toggle, Theme, Fullscreen & Credits Modal
 // ============================================================================
 dom.nextCatBtn.addEventListener('click', () => {
   audio.unlock();
@@ -742,6 +1160,32 @@ dom.modeBtn.addEventListener('click', () => {
   dom.modeIconMotion.hidden = !isMotion;
   dom.modeLabel.textContent = isMotion ? '動態' : '圖片';
   loadNextCat();
+});
+
+dom.arBtn.addEventListener('click', async () => {
+  audio.unlock();
+  dismissHint();
+  if (ar.active) {
+    ar.stop();
+    showState('已關閉 AR 實景', 1200);
+    return;
+  }
+  showState('正在開啟相機…');
+  try {
+    await ar.start('environment');
+    showState('AR 實景已啟用 · 可雙指擺放', 2200);
+  } catch {
+    ar.stop();
+    showState('無法啟用相機，請確認權限', 2400);
+  }
+});
+
+dom.flipCamBtn.addEventListener('click', async () => {
+  try {
+    await ar.flip();
+  } catch {
+    showState('無法切換鏡頭', 1800);
+  }
 });
 
 dom.soundBtn.addEventListener('click', () => {
@@ -821,6 +1265,10 @@ window.addEventListener('keydown', (e) => {
     dom.soundBtn.click();
   } else if (e.key.toLowerCase() === 'g') {
     dom.modeBtn.click();
+  } else if (e.key.toLowerCase() === 'a') {
+    dom.arBtn.click();
+  } else if (e.key.toLowerCase() === 'r') {
+    resetView(true);
   } else if (e.key.toLowerCase() === 'f') {
     dom.fullscreenBtn.click();
   }
