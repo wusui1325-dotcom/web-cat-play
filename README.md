@@ -2,7 +2,7 @@
 
 沉浸式線上擼貓模擬網頁，部署於 Cloudflare Pages。
 
-- **線上體驗**：https://web-cat-play.pages.dev
+- **線上體驗**：https://cat.wusper.com （備用：https://web-cat-play.pages.dev）
 - **開源授權**：MIT License
 
 ## 特色
