@@ -1,0 +1,42 @@
+# web-cat-play
+
+沉浸式線上擼貓模擬網頁，部署於 Cloudflare Pages。
+
+- **線上體驗**：https://web-cat-play.pages.dev
+- **開源授權**：MIT License
+
+## 特色
+
+- **極簡沉浸畫面**：全螢幕無干擾互動舞台，只保留必要的功能按鈕、素材來源與版權標識。
+- **現代黑白平面流線體 UI**：介面控制列與彈窗採用純黑白平面膠囊設計，每個按鈕與項目均配備獨立線條圖示；貓咪本身與撫摸互動回饋保留自然色彩與溫暖動態。
+- **即時取得貓咪影像與動態**：即時連線取得真實貓咪照片與動態 GIF，支援背景預載與一鍵切換。
+- **多手勢互動與視聽回饋**：
+  - **點擊（Tap / Click）**：輕拍彈跳回饋、波紋與愛心粒子，播放真實貓叫錄音。
+  - **長按（Hold）**：進入懷抱呼嚕狀態、呼吸脈動與呼嚕波紋，漸入播放真實貓咪呼嚕錄音。
+  - **拖動（Drag / Stroke）**：絲滑撫摸光軌、微傾視差與粒子回饋，依撫摸節奏動態調整真實呼嚕音量，持續撫摸會觸發親暱喵聲。
+- **100% 真實貓咪錄音（零 Web Audio 合成）**：所有貓叫與呼嚕聲皆來自真實錄音檔並透過原生 HTML5 `<audio>` 播放，完全不使用 Web Audio API 合成聲音。
+
+## 素材來源與授權（Credits）
+
+### 即時影像 API
+- [CATAAS (Cat as a Service)](https://cataas.com/) — 隨機貓咪圖片與 GIF 動態
+- [TheCatAPI](https://thecatapi.com/) — 隨機高畫質貓咪圖片與動態
+
+### 真實貓咪錄音（Wikimedia Commons）
+所有音檔已轉檔為通用 MP3 存放於 `audio/`：
+- `audio/meow-1.mp3` — [Maullido de gata hembra joven.ogg](https://commons.wikimedia.org/wiki/File:Maullido_de_gata_hembra_joven.ogg) by George Miquilena ([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/))
+- `audio/meow-2.mp3` — [Meow.ogg](https://commons.wikimedia.org/wiki/File:Meow.ogg) by Dan Crosby / Dcrosby ([CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/))
+- `audio/meow-3.mp3` — [Felis silvestris catus.ogg](https://commons.wikimedia.org/wiki/File:Felis_silvestris_catus.ogg) by Jeanot ([CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/))
+- `audio/purr-1.mp3` — [Whiskers' purr edit.ogg](https://commons.wikimedia.org/wiki/File:Whiskers%27_purr_edit.ogg) by Adam Cuerden, edited by X! (Public Domain)
+- `audio/purr-2.mp3` — [Purring cat bertie.ogg](https://commons.wikimedia.org/wiki/File:Purring_cat_bertie.ogg) by jim_mowatt (Public Domain)
+- `audio/purr-3.mp3` — [Purring cat.oga](https://commons.wikimedia.org/wiki/File:Purring_cat.oga) by Mysid (Public Domain)
+
+## 本地預覽
+
+純靜態網站，無需建置步驟：
+
+```bash
+python3 -m http.server 8080
+```
+
+開啟 `http://localhost:8080` 即可體驗。
